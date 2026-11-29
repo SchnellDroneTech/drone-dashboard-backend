@@ -9,7 +9,7 @@
  *
  * Two-phase flow:
  *   1. preview()  - pure generation + list of existing flights that would be overwritten
- *   2. commit()   - in one transaction: delete the district's flights on those days,
+ *   2. commit()   - in one transaction: delete the district + site's flights on those days,
  *                   then create exactly the flights the user saw in the preview
  */
 
@@ -239,6 +239,21 @@ function scheduleDay(durations: number[], profile: TimingProfile): [number, numb
 // SERVICE
 // =============================================================================
 
+/**
+ * Flights that an auto-generate run replaces: same district AND same site location
+ * (trimmed, case-insensitive) on days within the range. Shared by preview and commit
+ * so what the preview highlights is exactly what gets deleted.
+ */
+function overwriteScope(enforcementAreaId: string, location: string, startDate: string, endDate: string) {
+  return {
+    enforcementAreaId,
+    // Prisma runs an insensitive `equals` as ILIKE without escaping, so escape the
+    // wildcards or a site named "%" would match (and replace) every site.
+    location: { equals: location.trim().replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' as const },
+    flightDate: { gte: toDbDate(startDate), lte: toDbDate(endDate) },
+  };
+}
+
 class FlightAutoGenService {
   /**
    * Learn timing patterns from existing flights.
@@ -375,10 +390,10 @@ class FlightAutoGenService {
     return days;
   }
 
-  /** Existing flights of the district within the range, grouped by day */
-  private async existingByDay(enforcementAreaId: string, startDate: string, endDate: string) {
+  /** Existing flights of the district + site location within the range, grouped by day */
+  private async existingByDay(enforcementAreaId: string, location: string, startDate: string, endDate: string) {
     const rows = await prisma.flight.findMany({
-      where: { enforcementAreaId, flightDate: { gte: toDbDate(startDate), lte: toDbDate(endDate) } },
+      where: overwriteScope(enforcementAreaId, location, startDate, endDate),
       orderBy: [{ flightDate: 'asc' }, { takeoffTime: 'asc' }],
     });
     const map = new Map<string, ExistingFlightSummary[]>();
@@ -415,7 +430,7 @@ class FlightAutoGenService {
     const perDay = splitTotal(totalMinutes, days.length, jitter, dayMin, dayMax);
 
     // 2. Split each day into sorties and schedule them
-    const existing = await this.existingByDay(input.enforcementAreaId, input.startDate, input.endDate);
+    const existing = await this.existingByDay(input.enforcementAreaId, input.location, input.startDate, input.endDate);
     const previewDays: PreviewDay[] = days.map((date, i) => {
       const durations = splitTotal(perDay[i], k, 0.3, AUTOGEN_LIMITS.minFlightMinutes, perDay[i]);
       const slots = scheduleDay(durations, profile);
@@ -533,8 +548,10 @@ class FlightAutoGenService {
 
     const result = await prisma.$transaction(
       async (tx) => {
+        // Only the same district AND site location is replaced; other sites of the
+        // district on these days are separate flights and are kept.
         const deleted = await tx.flight.deleteMany({
-          where: { enforcementAreaId, flightDate: { gte: toDbDate(startDate), lte: toDbDate(endDate) } },
+          where: overwriteScope(enforcementAreaId, location, startDate, endDate),
         });
 
         // Flight codes are globally unique; other districts may share the same code
